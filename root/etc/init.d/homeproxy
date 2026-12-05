@@ -14,14 +14,70 @@ PROG="/usr/bin/sing-box"
 HP_DIR="/etc/homeproxy"
 RUN_DIR="/var/run/homeproxy"
 LOG_PATH="$RUN_DIR/homeproxy.log"
-DNSMASQ_DIR="/tmp/dnsmasq.d/dnsmasq-homeproxy.d"
+DNSMASQ_STATE="$RUN_DIR/dnsmasq.dir"
+# Legacy location used by older releases; still cleaned up on stop.
+LEGACY_DNSMASQ_DIR="/tmp/dnsmasq.d/dnsmasq-homeproxy.d"
 APILOCATION_PATH="/etc/nginx/conf.d/homeproxy.locations"
 
 log() {
 	echo -e "$(date "+%Y-%m-%d %H:%M:%S") [DAEMON] $*" >> "$LOG_PATH"
 }
 
+# Resolve the directory that the running dnsmasq instance really reads.
+#
+# dnsmasq only loads the single directory selected by
+# `dhcp.@dnsmasq[0].confdir` (default: /tmp/dnsmasq.<instance>.d) and ujail
+# bind-mounts exactly that directory.  Writing the hijack rules to a fixed
+# /tmp/dnsmasq.d therefore has no effect on firmware where the default
+# instance directory is used (iStoreOS / OpenWrt 24.10+), which silently
+# leaves DNS unmanaged and allows polluted answers to leak in.
+resolve_dnsmasq_dir() {
+	local confdir
+	confdir="$(uci -q get dhcp.@dnsmasq[0].confdir)"
+	if [ -n "$confdir" ]; then
+		echo "${confdir%%,*}"
+		return 0
+	fi
+
+	# The generated configuration is authoritative: the dnsmasq init script
+	# writes "conf-dir=<path>" into it, which also covers renamed or
+	# anonymous dhcp sections.
+	local f
+	for f in /var/etc/dnsmasq.conf.*; do
+		[ -f "$f" ] || continue
+		confdir="$(sed -n 's/^conf-dir=\([^,]*\).*/\1/p' "$f" | head -n 1)"
+		if [ -n "$confdir" ]; then
+			echo "$confdir"
+			return 0
+		fi
+	done
+
+	# Nothing to detect yet (dnsmasq never ran): pin the directory explicitly.
+	uci -q set dhcp.@dnsmasq[0].confdir="/tmp/dnsmasq.d"
+	uci -q commit dhcp
+	echo "/tmp/dnsmasq.d"
+}
+
+# `ip rule add` appends a new rule with a fresh preference index, it does not
+# replace an identical one. procd starts the service again without a
+# preceding stop on interface events and on reload after a configuration
+# change, and every such start left one more duplicate behind - a device was
+# found with 12 identical IPv4 and 13 IPv6 rules. Drop all matching rules
+# before adding the single current one so the list cannot grow.
+rule_reset() {
+	while ip rule del "$@" 2>/dev/null; do :; done
+}
+
+rule_reset6() {
+	while ip -6 rule del "$@" 2>/dev/null; do :; done
+}
+
 start_service() {
+	# The runtime directory lives on tmpfs, so it is gone after a reboot and
+	# after a `restart` on a freshly installed package (stop_service runs
+	# first). Create it before anything writes into it.
+	mkdir -p "$RUN_DIR"
+
 	# A fresh start always rebuilds the full rule set. Discard state left
 	# behind by a previous fail-over watchdog so it cannot get out of sync.
 	rm -f "$RUN_DIR/failover.state"
@@ -83,22 +139,31 @@ start_service() {
 		# DNSMasq rules
 		local ipv6_support
 		config_get_bool ipv6_support "config" "ipv6_support" "0"
-		local dns_port china_dns_server china_dns_port
+		local dns_port china_dns_server china_dns_port dnsmasq_dir
 		config_get dns_port "infra" "dns_port" "5333"
-		mkdir -p "$DNSMASQ_DIR"
-		echo -e "conf-dir=$DNSMASQ_DIR" > "$DNSMASQ_DIR/../dnsmasq-homeproxy.conf"
+		china_dns_server=""
+
+		# Write the rules into the directory dnsmasq actually loads, otherwise
+		# they are never read and DNS keeps going to the WAN resolvers.
+		dnsmasq_dir="$(resolve_dnsmasq_dir)"
+		echo "$dnsmasq_dir" > "$DNSMASQ_STATE"
+		mkdir -p "$dnsmasq_dir"
+		# Drop rules from a previous run / from the legacy location.
+		rm -f "$dnsmasq_dir"/homeproxy-*.conf
+		rm -rf "$LEGACY_DNSMASQ_DIR" "/tmp/dnsmasq.d/dnsmasq-homeproxy.conf"
+
 		case "$routing_mode" in
 		"gfwlist")
 			[ "$ipv6_support" -eq "0" ] || local gfw_nftset_v6=",6#inet#fw4#homeproxy_gfw_list_v6"
 			sed -r -e "s/(.*)/server=\/\1\/127.0.0.1#$dns_port\nnftset=\/\1\\/4#inet#fw4#homeproxy_gfw_list_v4$gfw_nftset_v6/g" \
-				"$HP_DIR/resources/gfw_list.txt" > "$DNSMASQ_DIR/gfw_list.conf"
+				"$HP_DIR/resources/gfw_list.txt" > "$dnsmasq_dir/homeproxy-gfw-list.conf"
 			;;
 		"bypass_mainland_china")
 			config_get china_dns_server "config" "china_dns_server"
 			config_get china_dns_port "infra" "china_dns_port" "5334"
 
 			if [ -e "/usr/bin/chinadns-ng" ] && [ -n "$china_dns_server" ]; then
-				cat <<-EOF >> "$DNSMASQ_DIR/redirect-dns.conf"
+				cat <<-EOF >> "$dnsmasq_dir/homeproxy-redirect-dns.conf"
 					no-poll
 					no-resolv
 					server=127.0.0.1#$china_dns_port
@@ -106,15 +171,15 @@ start_service() {
 			else
 				china_dns_server=""
 				sed -r -e "s/(.*)/server=\/\1\/127.0.0.1#$dns_port/g" \
-					"$HP_DIR/resources/gfw_list.txt" > "$DNSMASQ_DIR/gfw_list.conf"
+					"$HP_DIR/resources/gfw_list.txt" > "$dnsmasq_dir/homeproxy-gfw-list.conf"
 			fi
 			;;
 		"proxy_mainland_china")
 			sed -r -e "s/(.*)/server=\/\1\/127.0.0.1#$dns_port/g" \
-				"$HP_DIR/resources/china_list.txt" > "$DNSMASQ_DIR/china_list.conf"
+				"$HP_DIR/resources/china_list.txt" > "$dnsmasq_dir/homeproxy-china-list.conf"
 			;;
 		"custom"|"global")
-			cat <<-EOF >> "$DNSMASQ_DIR/redirect-dns.conf"
+			cat <<-EOF >> "$dnsmasq_dir/homeproxy-redirect-dns.conf"
 				no-poll
 				no-resolv
 				server=127.0.0.1#$dns_port
@@ -125,7 +190,7 @@ start_service() {
 		if [ "$routing_mode" != "custom" ] && [ -s "$HP_DIR/resources/proxy_list.txt" ]; then
 			[ "$ipv6_support" -eq "0" ] || local wan_nftset_v6=",6#inet#fw4#homeproxy_wan_proxy_addr_v6"
 			sed -r -e '/^\s*$/d' -e "s/(.*)/server=\/\1\/127.0.0.1#$dns_port\nnftset=\/\1\\/4#inet#fw4#homeproxy_wan_proxy_addr_v4$wan_nftset_v6/g" \
-				"$HP_DIR/resources/proxy_list.txt" > "$DNSMASQ_DIR/proxy_list.conf"
+				"$HP_DIR/resources/proxy_list.txt" > "$dnsmasq_dir/homeproxy-proxy-list.conf"
 		fi
 		/etc/init.d/dnsmasq restart >"/dev/null" 2>&1
 
@@ -140,10 +205,12 @@ start_service() {
 				local tproxy_mark
 				config_get tproxy_mark "infra" "tproxy_mark" "101"
 
+				rule_reset fwmark "$tproxy_mark" table "$table_mark"
 				ip rule add fwmark "$tproxy_mark" table "$table_mark"
 				ip route add local 0.0.0.0/0 dev lo table "$table_mark"
 
 				if [ "$ipv6_support" -eq "1" ]; then
+					rule_reset6 fwmark "$tproxy_mark" table "$table_mark"
 					ip -6 rule add fwmark "$tproxy_mark" table "$table_mark"
 					ip -6 route add local ::/0 dev lo table "$table_mark"
 				fi
@@ -159,9 +226,11 @@ start_service() {
 			ip link set "$tun_name" up
 
 			ip route replace default dev "$tun_name" table "$table_mark"
+			rule_reset fwmark "$tun_mark" lookup "$table_mark"
 			ip rule add fwmark "$tun_mark" lookup "$table_mark"
 
 			ip -6 route replace default dev "$tun_name" table "$table_mark"
+			rule_reset6 fwmark "$tun_mark" lookup "$table_mark"
 			ip -6 rule add fwmark "$tun_mark" lookup "$table_mark"
 			;;
 		esac
@@ -309,6 +378,16 @@ start_service() {
 	utpl -S "$HP_DIR/scripts/firewall_pre.ut" > "$RUN_DIR/fw4_pre.nft"
 	[ "$outbound_node" = "nil" ] || utpl -S "$HP_DIR/scripts/firewall_post.ut" > "$RUN_DIR/fw4_post.nft"
 	fw4 reload >"/dev/null" 2>&1
+	# `fw4 reload` drops /var/run/fw4.state and dies silently when that file is
+	# missing (stderr is redirected above), leaving the previous ruleset in
+	# place.  Verify that the generated rules really landed, and recover with a
+	# full firewall restart when they did not.
+	if [ "$outbound_node" != "nil" ] && \
+		{ ! nft list ruleset 2>/dev/null | grep -q "jump homeproxy_"; \
+		  ! nft list chain inet fw4 homeproxy_dns_hijack 2>/dev/null | grep -q "redirect to :53"; }; then
+		log "Warning: fw4 reload did not apply the proxy rules, restarting firewall."
+		/etc/init.d/firewall restart >"/dev/null" 2>&1
+	fi
 
 	# Node fail-over watchdog. When the main node is down, DNS hijack and
 	# transparent proxy rules are temporarily removed so direct networks
@@ -333,6 +412,11 @@ start_service() {
 }
 
 stop_service() {
+	# stop_service() rewrites the nft fragments below, so the tmpfs runtime
+	# directory has to exist even when the service is stopped first (a plain
+	# `restart` on a freshly installed package, or right after a reboot).
+	mkdir -p "$RUN_DIR"
+
 	# stop_service() already removes every DNS hijack and nftables rule and
 	# restarts dnsmasq/fw4, so no explicit fail-over restore is needed here.
 	rm -f "$RUN_DIR/failover.state"
@@ -365,6 +449,7 @@ stop_service() {
 
 	# Nftables rules
 	for i in "homeproxy_dstnat_redir" "homeproxy_output_redir" \
+		 "homeproxy_dns_hijack" \
 		 "homeproxy_redirect" "homeproxy_redirect_proxy" \
 		 "homeproxy_redirect_proxy_port" "homeproxy_redirect_lanac" \
 		 "homeproxy_mangle_prerouting" "homeproxy_mangle_output" \
@@ -388,7 +473,12 @@ stop_service() {
 	fw4 reload >"/dev/null" 2>&1
 
 	# Remove DNS hijack
-	rm -rf "$DNSMASQ_DIR/../dnsmasq-homeproxy.conf" "$DNSMASQ_DIR"
+	local dnsmasq_dir
+	dnsmasq_dir="$(cat "$DNSMASQ_STATE" 2>/dev/null)"
+	[ -n "$dnsmasq_dir" ] || dnsmasq_dir="$(resolve_dnsmasq_dir)"
+	rm -f "$dnsmasq_dir"/homeproxy-*.conf
+	rm -rf "$LEGACY_DNSMASQ_DIR" "/tmp/dnsmasq.d/dnsmasq-homeproxy.conf"
+	rm -f "$DNSMASQ_STATE"
 	/etc/init.d/dnsmasq restart >"/dev/null" 2>&1
 
 	rm -f "$RUN_DIR/sing-box-c.json" "$RUN_DIR/sing-box-c.log" \

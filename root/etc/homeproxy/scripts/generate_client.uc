@@ -67,11 +67,11 @@ if (routing_mode !== 'custom') {
 
 	direct_domain_list = trim(readfile(HP_DIR + '/resources/direct_list.txt'));
 	if (direct_domain_list)
-		direct_domain_list = split(direct_domain_list, /[\r\n]/);
+		direct_domain_list = filter(split(direct_domain_list, /[\r\n]/), (d) => length(d) > 0);
 
 	proxy_domain_list = trim(readfile(HP_DIR + '/resources/proxy_list.txt'));
 	if (proxy_domain_list)
-		proxy_domain_list = split(proxy_domain_list, /[\r\n]/);
+		proxy_domain_list = filter(split(proxy_domain_list, /[\r\n]/), (d) => length(d) > 0);
 } else {
 	/* DNS settings */
 	dns_default_strategy = uci.get(uciconfig, ucidnssetting, 'default_strategy');
@@ -303,13 +303,33 @@ function generate_outbound(node, tag_override) {
 		if (length(outbounds) === 0)
 			push(outbounds, 'direct-out');
 
-		/* sing-box rejects a default outbound which is not part of the list */
+		/*
+		 * sing-box rejects a default outbound which is not part of the list,
+		 * and a urltest outbound does not accept the `default` field at all.
+		 */
 		let default_out = null;
-		if (!isEmpty(node.default_selected) && node.default_selected !== 'block-out' &&
-		    outbound_is_alive(node.default_selected)) {
-			const tag = get_tag(node.default_selected, 'cfg-' + node.default_selected + '-out');
-			if (tag in outbounds)
-				default_out = tag;
+		if (node.type === 'selector') {
+			if (!isEmpty(node.default_selected) && node.default_selected !== 'block-out') {
+				if (outbound_is_alive(node.default_selected)) {
+					const tag = get_tag(node.default_selected, 'cfg-' + node.default_selected + '-out');
+					if (tag in outbounds)
+						default_out = tag;
+				}
+
+				/*
+				 * The node is gone (removed by a subscription update),
+				 * filtered out or not a member of the selected groups.
+				 * Falling back to the first outbound keeps the generated
+				 * config loadable.
+				 */
+				if (!default_out)
+					warn(sprintf('homeproxy: default outbound "%s" of "%s" is not available, falling back to "%s"\n',
+						node.default_selected, node.label || node['.name'], outbounds[0]));
+			}
+
+			/* sing-box uses the first outbound when no default is given */
+			if (!default_out)
+				default_out = outbounds[0];
 		}
 
 		return {
@@ -524,24 +544,126 @@ function get_detour(cfg) {
 	return (outbound !== 'block-out') ? outbound : null;
 }
 
-/* `block` is a rule action instead of an outbound since sing-box 1.11.0 */
-function get_route_action(outbound) {
+/*
+ * `block` is a rule action instead of an outbound since sing-box 1.11.0.
+ *
+ * The rule action `outbound` field only accepts a single tag (an array is
+ * rejected with `cannot unmarshal array into ... outbound of type string`),
+ * so a multi outbound selection is expanded into one rule per outbound. The
+ * first matching rule wins, which keeps the original order semantics.
+ */
+function merge_rule(conds, action) {
+	let rule = {};
+
+	for (let k in keys(conds))
+		rule[k] = conds[k];
+	for (let k in keys(action))
+		rule[k] = action[k];
+
+	return rule;
+}
+
+/*
+ * Returns the route rules (an array, may be empty) matching `conds` for the
+ * given outbound selection. It is intentionally side effect free: ucode
+ * resolves top level names at compile time, so a helper declared here cannot
+ * refer to `config` which is declared further below.
+ */
+function build_route_rules(conds, outbound) {
+	let rules = [], outbounds = [];
+
 	if (type(outbound) === 'array') {
-		let outbounds = [];
 		for (let i in outbound)
-			if (i !== 'block-out')
+			if (i !== 'block-out' && !isEmpty(i))
 				push(outbounds, i);
-
-		if (length(outbounds) === 0)
-			return { action: 'reject' };
-
-		return { action: 'route', outbound: outbounds };
+	} else if (!isEmpty(outbound) && outbound !== 'block-out') {
+		push(outbounds, outbound);
 	}
 
-	if (outbound === 'block-out')
-		return { action: 'reject' };
+	if (length(outbounds) === 0) {
+		push(rules, merge_rule(conds, { action: 'reject' }));
+		return rules;
+	}
 
-	return { action: 'route', outbound: outbound };
+	for (let tag in outbounds) {
+		const rule = merge_rule(conds, { action: 'route', outbound: tag });
+
+		/*
+		 * Destination override fields of the direct outbound are route
+		 * options since sing-box 1.11.0.
+		 */
+		const options = direct_overrides[tag];
+		if (options) {
+			rule.override_address = options.override_address;
+			rule.override_port = options.override_port;
+		}
+
+		push(rules, rule);
+	}
+
+	return rules;
+}
+
+/*
+ * Encrypted resolvers (DoH / DoT / DoQ) usually live outside of mainland
+ * China. Dialing them directly blocks for the whole connect timeout and
+ * stalls name resolution for every client behind the router, which shows up
+ * as bursts of `dial tcp <address>:443: i/o timeout` in the log. The form
+ * still defaults the outbound to "Direct", so this happens by default.
+ */
+function is_encrypted_dns(address) {
+	return !isEmpty(address) && match(address, /^(https?:\/\/|tls:\/\/|quic:\/\/|h3:\/\/)/);
+}
+
+function detour_is_direct(detour) {
+	if (isEmpty(detour))
+		return true;
+
+	if (type(detour) === 'array')
+		return length(filter(detour, (d) => d !== 'direct-out')) === 0;
+
+	return detour === 'direct-out';
+}
+
+function first_proxy_outbound(outbounds) {
+	if (isEmpty(outbounds))
+		return null;
+
+	for (let outbound in outbounds) {
+		if (isEmpty(outbound.type) || outbound.type in ['direct', 'block', 'dns'])
+			continue;
+
+		return outbound.tag;
+	}
+
+	return null;
+}
+
+/*
+ * A group is a better routing target than a single node: it keeps the failover
+ * behaviour the user configured.
+ */
+function preferred_proxy_outbound(outbounds) {
+	let fallback = null;
+
+	if (isEmpty(outbounds))
+		return null;
+
+	for (let outbound in outbounds) {
+		if (isEmpty(outbound.tag) || isEmpty(outbound.type))
+			continue;
+
+		if (outbound.type in ['direct', 'block', 'dns'])
+			continue;
+
+		if (outbound.type in ['selector', 'urltest'])
+			return outbound.tag;
+
+		if (isEmpty(fallback))
+			fallback = outbound.tag;
+	}
+
+	return fallback;
 }
 /* Config helper end */
 
@@ -818,6 +940,28 @@ if (!isEmpty(main_node)) {
 		      has_filter = !isEmpty(cfg.ip_cidr) || (cfg.ip_is_private === '1');
 
 		/*
+		 * `outbound` is not a DNS rule match condition since sing-box 1.14.0:
+		 * it was replaced by the `domain_resolver` of the outbound itself.
+		 * A rule left with nothing but its target would match every query and
+		 * - because the pre-seeded `nodes_domain` rule comes first - swallow
+		 * every rule the user configured after it. Node addresses are still
+		 * resolved through `default-dns` by the outbound domain resolver, so
+		 * dropping such a rule keeps the original behaviour.
+		 */
+		let has_conds = !isEmpty(get_ruleset(cfg.rule_set)) ||
+			!isEmpty(cfg.ip_cidr) || (cfg.ip_is_private === '1');
+
+		for (let k in keys(conds))
+			if (k !== 'invert' && !isEmpty(conds[k]))
+				has_conds = true;
+
+		if (!has_conds) {
+			warn(sprintf('homeproxy: DNS rule "%s" has no match condition supported by ' +
+			     'sing-box 1.14, ignored\n', cfg.label || cfg['.name']));
+			continue;
+		}
+
+		/*
 		 * Query the target server up front with the `evaluate` action and
 		 * match the address filter fields against its response instead.
 		 *
@@ -1079,6 +1223,26 @@ while (length(groups_tobe_checkedout) > 0) {
 		}
 	});
 }
+
+/*
+ * `config.dns.servers` is built before the proxy outbounds exist, so the
+ * fallback for encrypted resolvers that dial directly is applied here.
+ */
+for (let server in config.dns.servers) {
+	if (!(server.type in ['tls', 'https', 'quic', 'h3']) || !detour_is_direct(server.detour))
+		continue;
+
+	const proxy = first_proxy_outbound(config.outbounds);
+
+	if (isEmpty(proxy)) {
+		warn(sprintf('homeproxy: DNS server "%s" is encrypted but no proxy outbound ' +
+		     'is available, queries will most likely time out\n', server.tag));
+	} else {
+		warn(sprintf('homeproxy: DNS server "%s" is encrypted but connects directly, ' +
+		     'routing it through "%s" to keep it reachable\n', server.tag, proxy));
+		server.detour = proxy;
+	}
+}
 /* Outbound end */
 
 /* Routing rules start */
@@ -1136,7 +1300,7 @@ if (!isEmpty(main_node)) {
 			return null;
 
 		const outbound = get_outbound(cfg.outbound);
-		let rule = {
+		let conds = {
 			ip_version: strToInt(cfg.ip_version),
 			protocol: cfg.protocol,
 			network: cfg.network,
@@ -1162,23 +1326,8 @@ if (!isEmpty(main_node)) {
 		};
 
 		/* `block` is a rule action instead of an outbound since sing-box 1.11.0 */
-		const action = get_route_action(outbound);
-		for (let k in keys(action))
-			rule[k] = action[k];
-
-		/*
-		 * Destination override fields of the direct outbound are route
-		 * options since sing-box 1.11.0.
-		 */
-		if (action.action === 'route' && type(outbound) === 'string') {
-			const options = direct_overrides[outbound];
-			if (options) {
-				rule.override_address = options.override_address;
-				rule.override_port = options.override_port;
-			}
-		}
-
-		push(config.route.rules, rule);
+		for (let rule in build_route_rules(conds, outbound))
+			push(config.route.rules, rule);
 	});
 
 	const final_outbound = get_outbound(default_outbound);
@@ -1207,6 +1356,83 @@ if (!isEmpty(main_node)) {
 			});
 	}
 };
+
+/*
+ * Clients that carry their own encrypted resolver - browsers with "secure DNS",
+ * TVBox forks, Android private DNS - open a port 443 connection to a well known
+ * DoH endpoint. These endpoints sit outside of mainland China, so a direct dial
+ * hangs for the whole connect timeout and the client keeps retrying, which is
+ * the endless `dial tcp 104.16.248.249:443: i/o timeout | dial tcp
+ * 104.16.249.249:443: i/o timeout` flood. It is somebody else's resolver: it
+ * only works when it is reachable, so it belongs on the proxy as soon as the
+ * fall through outbound is direct. Traffic matched by a user rule never gets
+ * here.
+ */
+const known_doh_domains = [
+	'cloudflare-dns.com',
+	'chrome.cloudflare-dns.com',
+	'mozilla.cloudflare-dns.com',
+	'firefox.cloudflare-dns.com',
+	'security.cloudflare-dns.com',
+	'family.cloudflare-dns.com',
+	'dns.google',
+	'dns.google.com',
+	'dns.quad9.net',
+	'dns.nextdns.io',
+	'doh.opendns.com',
+	'dns.adguard-dns.com',
+	'dns.adguard.com',
+	'unfiltered.adguard-dns.com',
+	'doh.mullvad.net',
+	'dns.mullvad.net',
+	'doh.cleanbrowsing.org',
+	'doh.libredns.gr'
+];
+
+if (config.route.final === 'direct-out') {
+	const proxy = preferred_proxy_outbound(config.outbounds);
+
+	if (!isEmpty(proxy)) {
+		warn(sprintf('homeproxy: the default outbound is direct, routing the known ' +
+		     'encrypted DNS endpoints through "%s" so that clients using DoH keep a ' +
+		     'reachable resolver\n', proxy));
+		push(config.route.rules, {
+			domain: known_doh_domains,
+			action: 'route',
+			outbound: proxy
+		});
+	}
+}
+
+/*
+ * A resolver reached through the proxy answers with an overseas view of the
+ * network, but `route.final` decides per connection whether it is dialed
+ * directly. When the default outbound is "direct", every name that no rule
+ * set covers resolves to a foreign anycast address and is then dialed
+ * straight into the wall - the endless `dial tcp 104.16.x.x:443: i/o
+ * timeout` pattern. Direct traffic has to be resolved by a resolver that is
+ * reachable directly, otherwise the answer is unusable.
+ *
+ * Proxied traffic is unaffected: its domain matched a rule before the query
+ * was ever sent, so the remote resolver is still the one asking.
+ */
+if (config.route.final === 'direct-out' && !isEmpty(config.dns.final) &&
+    config.dns.final !== 'default-dns') {
+	let final_dns = null;
+	for (let server in config.dns.servers)
+		if (server.tag === config.dns.final) {
+			final_dns = server;
+			break;
+		}
+
+	if (final_dns && !detour_is_direct(final_dns.detour)) {
+		warn(sprintf('homeproxy: DNS server "%s" resolves through "%s" while the default ' +
+		     'outbound is direct, unmatched domains would get unreachable addresses; ' +
+		     'falling back to "default-dns" for the final answer\n',
+		     config.dns.final, final_dns.detour));
+		config.dns.final = 'default-dns';
+	}
+}
 
 /* Rule set */
 if (routing_mode === 'custom') {

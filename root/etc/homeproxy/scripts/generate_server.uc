@@ -159,7 +159,7 @@ uci.foreach(uciconfig, uciserver, (cfg) => {
 				enabled: true,
 				private_key: cfg.tls_reality_private_key,
 				short_id: cfg.tls_reality_short_id,
-				max_time_difference: cfg.tls_reality_max_time_difference ? (cfg.max_time_difference + 's') : null,
+				max_time_difference: cfg.tls_reality_max_time_difference ? (cfg.tls_reality_max_time_difference + 's') : null,
 				handshake: {
 					server: cfg.tls_reality_server_addr,
 					server_port: strToInt(cfg.tls_reality_server_port)

@@ -28,6 +28,53 @@ Migrated away from the legacy configuration format:
   are merged into `address`.
 - `experimental.cache_file.store_rdrc` is replaced by `store_dns`.
 
+Fixes carried over from the 1.11 tree (1.14.4-r12):
+- A routing rule with more than one selected outbound produced
+  `route.rules[N].outbound: cannot unmarshal array into ... of type string`
+  and sing-box refused to start, because the rule action `outbound` only
+  accepts a single tag. Such a rule is now expanded into one rule per
+  outbound (the first match wins, keeping the original order).
+- A urltest group with a default outbound produced
+  `outbounds[N].default: unknown field "default"` and sing-box refused to
+  start; the field is only written for selector groups. A selector whose
+  configured default is gone (removed node, filtered out, foreign group)
+  falls back to its first outbound instead of writing an invalid default.
+- Encrypted DNS servers (DoH / DoT / DoQ) whose outbound is direct are
+  routed through the first proxy outbound: such an endpoint can never be
+  reached directly from mainland China, and the form defaults the outbound
+  to "Direct".
+- When the default outbound is direct, the DNS `final` server is forced to
+  `default-dns` if it would otherwise answer through the proxy, and the known
+  DoH endpoints (`cloudflare-dns.com`, `dns.google`, `dns.quad9.net`, ...)
+  are routed through the proxy. This is the `dial tcp 104.16.248.249:443:
+  i/o timeout` flood: a direct connection cannot use an overseas answer, and
+  clients carrying their own resolver need a reachable endpoint.
+- `control.listen_interfaces` falls back to the LAN bridge list when empty
+  instead of matching every interface (WAN included), and non-LAN traffic is
+  no longer proxied unconditionally: it has to be listed in `wan_proxy_*`.
+- Traffic aimed at an address of the router itself is returned in the redirect
+  and tproxy chains (`fib daddr type local`) instead of being proxied into
+  `127.0.0.1:<port> -> <wan ip>:<port>` dead connections.
+- The server generator wrote `cfg.max_time_difference` (a field that does not
+  exist) instead of `cfg.tls_reality_max_time_difference`, so a REALITY server
+  with a maximum time difference set produced an invalid duration (`"s"`) and
+  failed to start.
+- The runtime directory is created before `start_service()` / `stop_service()`
+  writes into it, so a `restart` or a fresh install on a booted system does not
+  lose the DNS hijack state.
+- Empty lines in `direct_list.txt` / `proxy_list.txt` are dropped instead of
+  being emitted as empty domain keywords.
+
+1.14.4-r13:
+- The tproxy/tun routing rules are added idempotently. `ip rule add` appends a
+  *new* rule (with a fresh preference) every time it runs instead of replacing
+  an identical one, and procd can start the service again without a preceding
+  stop (interface events, reload after a configuration change). Each such
+  start left one more identical `fwmark 0x65 lookup 100` rule behind - a
+  device was found with 12 IPv4 and 13 IPv6 copies, so every packet walked a
+  dozen useless rules and the list grew without bound. All matching rules are
+  now removed before the current one is added.
+
 TODO:
 - Subscription page slow response with a large number of nodes
 - Refactor nft rules
