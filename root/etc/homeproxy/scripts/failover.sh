@@ -23,7 +23,8 @@
 CONF="homeproxy"
 HP_DIR="/etc/homeproxy"
 RUN_DIR="/var/run/homeproxy"
-DNSMASQ_DIR="/tmp/dnsmasq.d/dnsmasq-homeproxy.d"
+DNSMASQ_STATE="$RUN_DIR/dnsmasq.dir"
+LEGACY_DNSMASQ_DIR="/tmp/dnsmasq.d/dnsmasq-homeproxy.d"
 LOG_PATH="$RUN_DIR/homeproxy.log"
 
 STATE_FILE="$RUN_DIR/failover.state"
@@ -32,6 +33,15 @@ LOCK_DIR="$RUN_DIR/failover.lock"
 
 log() {
 	echo -e "$(date "+%Y-%m-%d %H:%M:%S") [FAILOVER] $*" >> "$LOG_PATH"
+}
+
+# The init script records the directory the running dnsmasq instance loads
+# (its confdir, which is also the only one ujail bind-mounts).
+dnsmasq_dir() {
+	local dir
+	dir="$(cat "$DNSMASQ_STATE" 2>/dev/null)"
+	[ -n "$dir" ] || dir="$LEGACY_DNSMASQ_DIR"
+	echo "$dir"
 }
 
 uci_get() {
@@ -103,11 +113,21 @@ probe_wget() {
 		/usr/bin/wget --spider -q -T "$TIMEOUT" "$PROBE_URL" >/dev/null 2>&1
 }
 
-if command -v nc >/dev/null 2>&1; then
-	PROBE=probe_nc
-elif command -v curl >/dev/null 2>&1; then
+# BusyBox can be built without FEATURE_NC_MAIN_EXTRA, in which case only the
+# bare `nc IPADDR PORT` form exists: no -w and therefore no timeout.  Using
+# such an nc would make every probe fail (and block forever), so the timeout
+# option has to be feature-detected rather than assumed.
+probe_nc_usable() {
+	nc -h 2>&1 | grep -q -- '-w'
+}
+
+# curl is the most accurate probe (real HTTP status through the mixed
+# inbound), so prefer it; fall back to nc only when its timeout option exists.
+if command -v curl >/dev/null 2>&1; then
 	PROBE=probe_curl
-elif [ -x /usr/bin/wget ]; then
+elif command -v nc >/dev/null 2>&1 && probe_nc_usable; then
+	PROBE=probe_nc
+elif [ -x /usr/bin/wget ] || command -v wget >/dev/null 2>&1; then
 	PROBE=probe_wget
 else
 	# Stay alive so procd does not enter a respawn loop. Without a probe we
@@ -117,6 +137,51 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Firewall apply helpers.
+#
+# `fw4 reload` is not self-verifying: it deletes /var/run/fw4.state before
+# regenerating the ruleset and dies when that file is missing, and the caller
+# usually redirects stderr away.  The old ruleset then silently stays in place
+# (or stays missing), so every transition has to be verified and retried.
+# ---------------------------------------------------------------------------
+# The DNS hijack is a separate base chain (no "jump homeproxy_" token), so it
+# has to be checked explicitly - otherwise a half-applied ruleset would look
+# healthy while still forcing every client query through a dead resolver.
+dns_hijack_active() {
+	nft list chain inet fw4 homeproxy_dns_hijack 2>/dev/null | grep -q "redirect to :53"
+}
+
+fw4_state_matches() {
+	case "$1" in
+	degraded)
+		! nft list ruleset 2>/dev/null | grep -q "jump homeproxy_" && ! dns_hijack_active
+		;;
+	*)
+		nft list ruleset 2>/dev/null | grep -q "jump homeproxy_" && dns_hijack_active
+		;;
+	esac
+}
+
+fw4_apply() {
+	local want="$1" i=0
+
+	while [ "$i" -lt 3 ]; do
+		fw4 reload >/dev/null 2>&1
+		sleep 1
+		fw4_state_matches "$want" && return 0
+		i=$((i + 1))
+	done
+
+	# A full restart also recreates /var/run/fw4.state, which `fw4 reload`
+	# depends on, so it recovers from the "appears to be already loaded" /
+	# "does not appear to be loaded" dead ends.
+	log "fw4 reload did not take effect, restarting the firewall service."
+	/etc/init.d/firewall restart >/dev/null 2>&1
+	sleep 1
+	fw4_state_matches "$want"
+}
+
+# ---------------------------------------------------------------------------
 # Degraded mode: drop the DNS hijack and all transparent proxy rules.
 # ---------------------------------------------------------------------------
 degrade() {
@@ -124,13 +189,15 @@ degrade() {
 
 	log "Main node is unreachable, falling back to direct connection."
 
-	mkdir -p "$DNSMASQ_DIR"
+	local dir
+	dir="$(dnsmasq_dir)"
+	mkdir -p "$dir"
 	rm -rf "$BACKUP_DIR"
 	mkdir -p "$BACKUP_DIR"
-	cp -a "$DNSMASQ_DIR"/. "$BACKUP_DIR"/ 2>/dev/null
+	cp -a "$dir"/homeproxy-*.conf "$BACKUP_DIR"/ 2>/dev/null
 	# Removing the generated files also removes "no-resolv"/"no-poll", so
 	# dnsmasq falls back to the system (WAN) resolvers again.
-	rm -f "$DNSMASQ_DIR"/*.conf
+	rm -f "$dir"/homeproxy-*.conf
 
 	# Restart dnsmasq first: the removed .conf files also contain "nftset="
 	# references to the homeproxy sets, which must be gone before fw4 drops
@@ -138,7 +205,9 @@ degrade() {
 	# ruleset without any homeproxy chain/set, so every packet is direct.
 	/etc/init.d/dnsmasq restart >/dev/null 2>&1
 	echo > "$RUN_DIR/fw4_post.nft"
-	fw4 reload >/dev/null 2>&1
+	if ! fw4_apply degraded; then
+		log "Warning: proxy rules may still be active, direct mode is not complete."
+	fi
 
 	echo degraded > "$STATE_FILE"
 	log "Direct-connection fallback is active; waiting for the node to recover."
@@ -152,17 +221,23 @@ recover() {
 
 	log "Main node recovered, restoring homeproxy rules."
 
-	mkdir -p "$DNSMASQ_DIR"
-	[ -d "$BACKUP_DIR" ] && cp -a "$BACKUP_DIR"/. "$DNSMASQ_DIR"/ 2>/dev/null
+	local dir
+	dir="$(dnsmasq_dir)"
+	mkdir -p "$dir"
+	[ -d "$BACKUP_DIR" ] && cp -a "$BACKUP_DIR"/homeproxy-*.conf "$dir"/ 2>/dev/null
 
-	# Rebuild the firewall rules before dnsmasq, because the restored config
-	# references the homeproxy nft sets which have to exist at startup.
 	utpl -S "$HP_DIR/scripts/firewall_post.ut" > "$RUN_DIR/fw4_post.nft"
 	if [ ! -s "$RUN_DIR/fw4_post.nft" ]; then
 		log "Failed to rebuild firewall rules, staying in direct mode."
 		return 1
 	fi
-	fw4 reload >/dev/null 2>&1
+
+	# Rebuild the firewall rules before dnsmasq, because the restored config
+	# references the homeproxy nft sets which have to exist at startup.
+	if ! fw4_apply normal; then
+		log "Failed to restore the proxy firewall rules, staying in direct mode."
+		return 1
+	fi
 	/etc/init.d/dnsmasq restart >/dev/null 2>&1
 
 	rm -f "$STATE_FILE"

@@ -3,76 +3,77 @@ So this fork will not continue to provide support for new SB features in the fut
 Goodbye. everyone.
 
 For developers:
-This is the sing-box 1.11 edition of luci-app-homeproxy.
-Requires sing-box 1.11.x (tested with 1.11.1). It does NOT work with
-sing-box 1.12.0 or later, and it is not an upgrade path for the 1.14 tree
-in ../luci-app-homeproxy-master-1.14.4 - use that one for sing-box 1.14.x.
+Requires sing-box 1.14.0 or later (tested with 1.14.4).
 
-Generated sing-box configuration uses the legacy (1.11 compatible) format:
-- DNS servers use the legacy `address` string format (`udp://`, `tcp://`,
-  `tls://`, `https://`, `quic://`, `h3://`, `dhcp://`, `local`,
-  `rcode://name_error`); the type based format is only available since 1.12.
-- DNS rules use `action: "route"` + `server` (the `predefined`, `evaluate`
-  and `match_response` actions only exist since 1.12/1.14). A `block-dns`
-  server (`rcode://name_error`) provides the blocked answer.
-- DNS response matching (`ip_cidr` / `ip_is_private`) was dropped by
-  sing-box 1.11, so those DNS rule fields are not generated any more, and
-  the DNS rule `outbound` field (a 1.14 domain resolver item) is ignored.
-  Use the outbound/DNS server domain strategy options instead.
-- A DNS rule that is left without any match condition is ignored (with a
-  warning in the service log) instead of being written out: sing-box 1.11
-  refuses to start with `parse dns rule[N]: missing conditions`. This
-  affects the pre-seeded `nodes_domain` rule of the default configuration,
-  which only carries an `outbound`; give it a domain or ruleset condition
-  if it should match, otherwise it has no effect on 1.11.
-- Outbound `domain_strategy` is used instead of `domain_resolver` and
-  `route.default_domain_resolver` (both only exist since 1.14).
-- TUN keeps `endpoint_independent_nat` instead of the 1.14 `udp_mapping` /
-  `udp_filtering` fields.
-- `experimental.cache_file.store_rdrc` is used instead of `store_dns`.
-- Inline ACME is written to the `acme` TLS field instead of
-  `certificate_provider`.
-- wireguard (endpoint), rule actions (`sniff`, `hijack-dns`, `route`,
-  `route-options`, `reject`) and the direct outbound `routing_mark` are
-  already 1.11 features and are kept as is. Because the rule action
-  `outbound` field accepts a single tag only, a routing rule with multiple
-  outbounds is expanded into one rule per outbound.
-- "Override destination" cannot be expressed by the `sniff` rule action on
-  1.11: its `override_destination` field only exists since 1.12 and is
-  rejected as an unknown field by 1.11. The deprecated inbound level fields
-  (`sniff` / `sniff_override_destination`) are still honoured by 1.11, so they
-  are written instead. In the custom routing mode sniffing is now always
-  enabled and the switch only controls the destination override: an
-  unsniffed connection carries no domain, so every domain/ruleset condition
-  of the custom rules stops matching and the traffic is silently handed to
-  the default outbound, which looks like "no internet" whenever that outbound
-  is not a proxy. Clearing the switch keeps the domain based routing and only
-  leaves the destination address untouched (the outbound receives the ip).
-  Only the custom routing mode reads the switch from the configuration (the
-  other modes have always forced global sniffing), so the behaviour of
-  bypass/gfwlist/tun is unchanged.
-- A selector never carries a `default` outbound which is not part of its own
-  outbound list, and a urltest never carries a `default` at all: sing-box
-  1.11 refuses both. When the configured default node is gone (removed by a
-  subscription update), filtered out, or not a member of the selected
-  subscription groups, the first outbound is used and a warning is logged.
-  The default outbound dropdown of a group based selector lists the nodes of
-  the selected subscription groups.
+Migrated away from the legacy configuration format:
+- DNS servers use the new type based format (`udp` / `tcp` / `tls` / `https` / `quic` /
+  `h3` / `dhcp` / `local` / `fakeip`) instead of `address` strings.
+- `rcode://` DNS servers are replaced by the `predefined` DNS rule action.
+- The `block` and `dns` special outbounds are replaced by the `reject` and
+  `hijack-dns` route rule actions.
+- Inbound `sniff` / `sniff_override_destination` / `domain_strategy` are replaced
+  by the `sniff` and `resolve` route rule actions.
+- The outbound `domain_strategy`, and the DNS server `address_resolver` /
+  `address_strategy` option, are replaced by `domain_resolver`.
+- The direct outbound `override_address` / `override_port` fields are replaced by
+  `route-options`.
+- WireGuard is generated as an endpoint instead of an outbound.
+- Every dial field using a domain name needs a `domain_resolver`; `route.default_domain_resolver`
+  is set to the default DNS server as the fallback, and DNS servers dialing a domain name get
+  an explicit one.
+- The per DNS server `client_subnet` option is gone, `client_subnet` is only available globally
+  (DNS settings) and on DNS rules.
+- TUN `endpoint_independent_nat` is superseded by the UDP NAT fields
+  (`udp_mapping` / `udp_filtering`), and TUN `inet4_address` / `inet6_address`
+  are merged into `address`.
+- `experimental.cache_file.store_rdrc` is replaced by `store_dns`.
 
-Firewall:
-- Port 53 is no longer part of the default "common ports" list. DNS is
-  served by dnsmasq and the sing-box DNS inbound, transparently proxying
-  UDP/53 broke name resolution for the whole LAN in custom routing mode.
-  The nft rules also always return UDP/53 in the tproxy and tun paths, so
-  existing configurations which still list port 53 keep working.
+Fixes carried over from the 1.11 tree (1.14.4-r12):
+- A routing rule with more than one selected outbound produced
+  `route.rules[N].outbound: cannot unmarshal array into ... of type string`
+  and sing-box refused to start, because the rule action `outbound` only
+  accepts a single tag. Such a rule is now expanded into one rule per
+  outbound (the first match wins, keeping the original order).
+- A urltest group with a default outbound produced
+  `outbounds[N].default: unknown field "default"` and sing-box refused to
+  start; the field is only written for selector groups. A selector whose
+  configured default is gone (removed node, filtered out, foreign group)
+  falls back to its first outbound instead of writing an invalid default.
+- Encrypted DNS servers (DoH / DoT / DoQ) whose outbound is direct are
+  routed through the first proxy outbound: such an endpoint can never be
+  reached directly from mainland China, and the form defaults the outbound
+  to "Direct".
+- When the default outbound is direct, the DNS `final` server is forced to
+  `default-dns` if it would otherwise answer through the proxy, and the known
+  DoH endpoints (`cloudflare-dns.com`, `dns.google`, `dns.quad9.net`, ...)
+  are routed through the proxy. This is the `dial tcp 104.16.248.249:443:
+  i/o timeout` flood: a direct connection cannot use an overseas answer, and
+  clients carrying their own resolver need a reachable endpoint.
+- `control.listen_interfaces` falls back to the LAN bridge list when empty
+  instead of matching every interface (WAN included), and non-LAN traffic is
+  no longer proxied unconditionally: it has to be listed in `wan_proxy_*`.
+- Traffic aimed at an address of the router itself is returned in the redirect
+  and tproxy chains (`fib daddr type local`) instead of being proxied into
+  `127.0.0.1:<port> -> <wan ip>:<port>` dead connections.
+- The server generator wrote `cfg.max_time_difference` (a field that does not
+  exist) instead of `cfg.tls_reality_max_time_difference`, so a REALITY server
+  with a maximum time difference set produced an invalid duration (`"s"`) and
+  failed to start.
+- The runtime directory is created before `start_service()` / `stop_service()`
+  writes into it, so a `restart` or a fresh install on a booted system does not
+  lose the DNS hijack state.
+- Empty lines in `direct_list.txt` / `proxy_list.txt` are dropped instead of
+  being emitted as empty domain keywords.
 
-Upgrading:
-- LuCI serves the view JavaScript files from /www/luci-static/resources with
-  long lived caching, and the URL is not versioned. After installing a new
-  package, hard refresh the browser (Ctrl/Cmd + Shift + R, or clear the site
-  cache) before judging the UI. Otherwise the old node.js keeps running and
-  newly added fields (for example the "Default Outbound" row of a selector)
-  appear to be missing even though the installed file is correct.
+1.14.4-r13:
+- The tproxy/tun routing rules are added idempotently. `ip rule add` appends a
+  *new* rule (with a fresh preference) every time it runs instead of replacing
+  an identical one, and procd can start the service again without a preceding
+  stop (interface events, reload after a configuration change). Each such
+  start left one more identical `fwmark 0x65 lookup 100` rule behind - a
+  device was found with 12 IPv4 and 13 IPv6 copies, so every packet walked a
+  dozen useless rules and the list grew without bound. All matching rules are
+  now removed before the current one is added.
 
 TODO:
 - Subscription page slow response with a large number of nodes

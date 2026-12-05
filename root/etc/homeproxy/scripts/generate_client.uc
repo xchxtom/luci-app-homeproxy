@@ -145,6 +145,8 @@ let checkedout_nodes = [],
     checkedout_groups = [],
     groups_tobe_checkedout = [],
     endpoints = [],
+    rcode_servers = {},
+    domain_resolvers = {},
     direct_overrides = {};
 /* UCI config end */
 
@@ -545,9 +547,10 @@ function get_detour(cfg) {
 /*
  * `block` is a rule action instead of an outbound since sing-box 1.11.0.
  *
- * The rule action `outbound` field only accepts a single tag in sing-box
- * 1.11, so a multi outbound selection is expanded into one rule per outbound.
- * The first matching rule wins, which keeps the original order semantics.
+ * The rule action `outbound` field only accepts a single tag (an array is
+ * rejected with `cannot unmarshal array into ... outbound of type string`),
+ * so a multi outbound selection is expanded into one rule per outbound. The
+ * first matching rule wins, which keeps the original order semantics.
  */
 function merge_rule(conds, action) {
 	let rule = {};
@@ -600,6 +603,68 @@ function build_route_rules(conds, outbound) {
 
 	return rules;
 }
+
+/*
+ * Encrypted resolvers (DoH / DoT / DoQ) usually live outside of mainland
+ * China. Dialing them directly blocks for the whole connect timeout and
+ * stalls name resolution for every client behind the router, which shows up
+ * as bursts of `dial tcp <address>:443: i/o timeout` in the log. The form
+ * still defaults the outbound to "Direct", so this happens by default.
+ */
+function is_encrypted_dns(address) {
+	return !isEmpty(address) && match(address, /^(https?:\/\/|tls:\/\/|quic:\/\/|h3:\/\/)/);
+}
+
+function detour_is_direct(detour) {
+	if (isEmpty(detour))
+		return true;
+
+	if (type(detour) === 'array')
+		return length(filter(detour, (d) => d !== 'direct-out')) === 0;
+
+	return detour === 'direct-out';
+}
+
+function first_proxy_outbound(outbounds) {
+	if (isEmpty(outbounds))
+		return null;
+
+	for (let outbound in outbounds) {
+		if (isEmpty(outbound.type) || outbound.type in ['direct', 'block', 'dns'])
+			continue;
+
+		return outbound.tag;
+	}
+
+	return null;
+}
+
+/*
+ * A group is a better routing target than a single node: it keeps the failover
+ * behaviour the user configured.
+ */
+function preferred_proxy_outbound(outbounds) {
+	let fallback = null;
+
+	if (isEmpty(outbounds))
+		return null;
+
+	for (let outbound in outbounds) {
+		if (isEmpty(outbound.tag) || isEmpty(outbound.type))
+			continue;
+
+		if (outbound.type in ['direct', 'block', 'dns'])
+			continue;
+
+		if (outbound.type in ['selector', 'urltest'])
+			return outbound.tag;
+
+		if (isEmpty(fallback))
+			fallback = outbound.tag;
+	}
+
+	return fallback;
+}
 /* Config helper end */
 
 const config = {};
@@ -613,22 +678,88 @@ config.log = {
 };
 
 /*
- * sing-box 1.11 only supports the legacy DNS server format, that is an
- * `address` string such as `udp://1.1.1.1`, `tcp://1.1.1.1:53`,
- * `tls://1.1.1.1:853`, `https://dns.example/dns-query`, `local`,
- * `dhcp://auto` or `rcode://name_error`. The type based format
- * (`{"type": "udp", "server": ...}`) is only available since 1.12.
+ * Legacy DNS server addresses (`address` strings) are removed in sing-box
+ * 1.14.0, translate them into the new type based format.
  */
-function wrap_dns_address(protocol, server) {
-	if (isEmpty(server))
-		return protocol;
+function parse_dnsaddress(address) {
+	if (isEmpty(address))
+		return null;
 
-	const host = validation('ip6addr', server) ? `[${server}]` : server;
+	const url = parseURL(address);
+	/* A bare IP or host name: plain UDP DNS */
+	if (!url)
+		return { type: 'udp', server: address };
 
-	return `${protocol}://${host}`;
+	switch (url.protocol) {
+	case 'local':
+	case 'fakeip':
+		return { type: url.protocol };
+
+	case 'dhcp':
+		return (url.hostname === 'auto') ? { type: 'dhcp' } :
+			{ type: 'dhcp', interface: url.hostname };
+
+	case 'tcp':
+	case 'udp':
+	case 'tls':
+	case 'quic':
+		return {
+			type: url.protocol,
+			server: url.hostname,
+			server_port: strToInt(url.port)
+		};
+
+	case 'https':
+	case 'h3':
+		return {
+			type: url.protocol,
+			server: url.hostname,
+			server_port: strToInt(url.port),
+			path: (url.pathname && url.pathname !== '/') ? url.pathname : null
+		};
+
+	default:
+		return { type: 'udp', server: address };
+	}
 }
 
-/* Match conditions of a custom DNS rule */
+/*
+ * `rcode://` DNS servers are removed in sing-box 1.14.0, they are replaced by the
+ * `predefined` DNS rule action.
+ */
+const rcode_map = {
+	success: 'NOERROR',
+	format_error: 'FORMERR',
+	server_failure: 'SERVFAIL',
+	name_error: 'NXDOMAIN',
+	not_implemented: 'NOTIMP',
+	refused: 'REFUSED'
+};
+
+function parse_dnsrcode(address) {
+	if (isEmpty(address))
+		return null;
+
+	if (address === 'block-dns')
+		return 'NXDOMAIN';
+
+	const rcode = match(address, /^rcode:\/\/(.*)$/);
+	return rcode ? (rcode_map[rcode[1]] || 'NXDOMAIN') : null;
+}
+
+/* `server` is a part of the DNS rule action since sing-box 1.11.0 */
+function get_dns_action(server) {
+	const rcode = parse_dnsrcode(server) || rcode_servers[get_resolver(server)];
+	if (rcode)
+		return { action: 'predefined', rcode: rcode };
+
+	return { action: 'route', server: get_resolver(server) };
+}
+
+/*
+ * Match conditions of a custom DNS rule. Shared by the `evaluate` rule and the
+ * following response matching rule.
+ */
 function get_dns_conds(cfg) {
 	return {
 		ip_version: strToInt(cfg.ip_version),
@@ -654,37 +785,15 @@ function get_dns_conds(cfg) {
 }
 
 /*
- * sing-box 1.11 rejects a DNS rule that carries no match condition at all
- * ("missing conditions"), and the fields that made such a rule non empty in
- * 1.14 (`outbound`, `ip_cidr`, `ip_is_private`, `match_response`) do not
- * exist here. Detect them so that a single leftover rule cannot break the
- * whole configuration.
+ * Legacy outbound DNS rule items are removed in sing-box 1.14.0: dialing a
+ * domain name without a domain resolver is rejected, so the resolver has to
+ * be named explicitly and falls back to the default DNS server.
  */
-const dns_rule_meta_keys = {
-	action: true,
-	server: true,
-	disable_cache: true,
-	rewrite_ttl: true,
-	client_subnet: true,
-	invert: true
-};
-
-function dns_rule_has_conds(rule) {
-	for (let k in keys(rule))
-		if (!dns_rule_meta_keys[k] && !isEmpty(rule[k]))
-			return true;
-
-	return false;
-}
-
-function push_dns_rule(rule, name) {
-	if (dns_rule_has_conds(rule)) {
-		push(config.dns.rules, rule);
-		return;
-	}
-
-	warn('homeproxy: DNS rule "' + name + '" has no match condition supported ' +
-	     'by sing-box 1.11, ignored\n');
+function get_domain_resolver(resolver, strategy) {
+	return {
+		server: get_resolver(resolver) || 'default-dns',
+		strategy: strategy
+	};
 }
 
 /* DNS start */
@@ -692,18 +801,15 @@ function push_dns_rule(rule, name) {
 config.dns = {
 	servers: [
 		{
+			type: 'udp',
 			tag: 'default-dns',
-			address: wrap_dns_address('udp', wan_dns),
+			server: wan_dns,
 			detour: 'direct-out'
 		},
 		{
+			type: 'local',
 			tag: 'system-dns',
-			address: 'local',
 			detour: 'direct-out'
-		},
-		{
-			tag: 'block-dns',
-			address: 'rcode://name_error'
 		}
 	],
 	rules: [],
@@ -717,33 +823,37 @@ if (!isEmpty(main_node)) {
 	/* Avoid DNS loop */
 	const main_node_addr = uci.get(uciconfig, main_node, 'address');
 	if (validateHostname(main_node_addr))
-		push_dns_rule({
+		push(config.dns.rules, {
 			domain: main_node_addr,
+			action: 'route',
 			server: 'default-dns'
-		}, 'main_node');
+		});
 
 	if (dedicated_udp_node) {
 		const main_udp_node_addr = uci.get(uciconfig, main_udp_node, 'address');
 		if (validateHostname(main_udp_node_addr))
-			push_dns_rule({
+			push(config.dns.rules, {
 				domain: main_udp_node_addr,
+				action: 'route',
 				server: 'default-dns'
-			}, 'main_udp_node');
+			});
 	}
 
 	if (direct_domain_list)
-		push_dns_rule({
+		push(config.dns.rules, {
 			domain_keyword: direct_domain_list,
+			action: 'route',
 			server: 'default-dns'
-		}, 'direct_list');
+		});
 
 	/* Filter out SVCB/HTTPS queries for "exquisite" Apple devices */
 	if (routing_mode === 'gfwlist' || proxy_domain_list)
-		push_dns_rule({
+		push(config.dns.rules, {
 			domain_keyword: (routing_mode !== 'gfwlist') ? proxy_domain_list : null,
 			query_type: [64, 65],
-			server: 'block-dns'
-		}, 'svcb_filter');
+			action: 'predefined',
+			rcode: 'NXDOMAIN'
+		});
 
 	if (isEmpty(config.dns.rules))
 		config.dns.rules = null;
@@ -751,13 +861,15 @@ if (!isEmpty(main_node)) {
 	let default_final_dns = 'default-dns';
 	/* Main DNS */
 	if (dns_server !== wan_dns) {
+		const main_dns = parse_dnsaddress('tcp://' + (validation('ip6addr', dns_server) ? `[${dns_server}]` : dns_server));
 		push(config.dns.servers, {
+			type: main_dns.type,
 			tag: 'main-dns',
-			address: match(dns_server, /:\/\//) ? dns_server : wrap_dns_address('tcp', dns_server),
-			strategy: (ipv6_support !== '1') ? 'ipv4_only' : null,
-			address_resolver: 'default-dns',
-			address_strategy: (ipv6_support !== '1') ? 'ipv4_only' : null,
-			detour: 'main-out'
+			server: main_dns.server,
+			server_port: main_dns.server_port,
+			detour: 'main-out',
+			/* Legacy DNS server `strategy` is replaced by the domain resolver */
+			domain_resolver: get_domain_resolver('default-dns', (ipv6_support !== '1') ? 'ipv4_only' : null)
 		});
 
 		default_final_dns = 'main-dns';
@@ -770,39 +882,124 @@ if (!isEmpty(main_node)) {
 		if (cfg.enabled !== '1')
 			return;
 
-		/* A bare address is treated as UDP DNS by sing-box */
-		if (isEmpty(cfg.address))
+		const tag = 'cfg-' + cfg['.name'] + '-dns';
+
+		const rcode = parse_dnsrcode(cfg.address);
+		if (rcode) {
+			rcode_servers[tag] = rcode;
+			return;
+		}
+
+		const server = parse_dnsaddress(cfg.address);
+		if (isEmpty(server))
 			return;
 
 		push(config.dns.servers, {
-			tag: 'cfg-' + cfg['.name'] + '-dns',
-			address: cfg.address,
-			address_resolver: get_resolver(cfg.address_resolver),
-			address_strategy: cfg.address_strategy,
-			strategy: cfg.resolve_strategy,
+			type: server.type,
+			tag: tag,
+			server: server.server,
+			server_port: server.server_port,
+			path: server.path,
+			interface: server.interface,
 			detour: get_detour(cfg.outbound),
-			client_subnet: cfg.client_subnet
+			/*
+			 * address_resolver / address_strategy and the legacy server
+			 * strategy option are replaced by domain_resolver, which is
+			 * only needed (and only accepted) by servers dialing a domain
+			 * name.
+			 *
+			 * client_subnet is a DNS rule / domain resolver field, DNS
+			 * servers do not accept it; dns.client_subnet is global.
+			 */
+			domain_resolver: (!isEmpty(server.server) && validateHostname(server.server)) ?
+				get_domain_resolver(cfg.address_resolver, cfg.address_strategy || cfg.resolve_strategy) : null
 		});
 	});
 
 	/* DNS rules */
+	let dns_rules = [];
 	uci.foreach(uciconfig, ucidnsrule, (cfg) => {
-		if (cfg.enabled !== '1')
-			return;
+		if (cfg.enabled === '1')
+			push(dns_rules, cfg);
+	});
 
-		const conds = get_dns_conds(cfg);
+	/*
+	 * Legacy address filter fields (`ip_cidr` / `ip_is_private` without
+	 * `match_response`) are rejected at startup as soon as any DNS rule
+	 * uses `ip_version`, `query_type`, `evaluate` or `match_response`.
+	 * The check is global, so migrate every affected rule at once.
+	 */
+	let resp_match = (routing_mode === 'gfwlist') || !isEmpty(proxy_domain_list);
+	for (let cfg in dns_rules)
+		if ((cfg.match_response === '1') || !isEmpty(cfg.ip_version) || !isEmpty(cfg.query_type))
+			resp_match = true;
+
+	for (let cfg in dns_rules) {
+		const action = get_dns_action(cfg.server),
+		      conds = get_dns_conds(cfg),
+		      has_filter = !isEmpty(cfg.ip_cidr) || (cfg.ip_is_private === '1');
 
 		/*
-		 * The rule `outbound` field, `ip_cidr`, `ip_is_private` and
-		 * `match_response` are not emitted on purpose: they only exist in
-		 * sing-box 1.12+, and a stray `ip_cidr` would match every query on
-		 * sing-box 1.11 and break name resolution.
-		 *
-		 * A rule left without any condition (for example the pre-seeded
-		 * `nodes_domain` rule, which only has an `outbound`) is dropped by
-		 * push_dns_rule() instead of making sing-box refuse to start.
+		 * `outbound` is not a DNS rule match condition since sing-box 1.14.0:
+		 * it was replaced by the `domain_resolver` of the outbound itself.
+		 * A rule left with nothing but its target would match every query and
+		 * - because the pre-seeded `nodes_domain` rule comes first - swallow
+		 * every rule the user configured after it. Node addresses are still
+		 * resolved through `default-dns` by the outbound domain resolver, so
+		 * dropping such a rule keeps the original behaviour.
 		 */
-		push_dns_rule({
+		let has_conds = !isEmpty(get_ruleset(cfg.rule_set)) ||
+			!isEmpty(cfg.ip_cidr) || (cfg.ip_is_private === '1');
+
+		for (let k in keys(conds))
+			if (k !== 'invert' && !isEmpty(conds[k]))
+				has_conds = true;
+
+		if (!has_conds) {
+			warn(sprintf('homeproxy: DNS rule "%s" has no match condition supported by ' +
+			     'sing-box 1.14, ignored\n', cfg.label || cfg['.name']));
+			continue;
+		}
+
+		/*
+		 * Query the target server up front with the `evaluate` action and
+		 * match the address filter fields against its response instead.
+		 *
+		 * `evaluate` needs a real DNS server, so predefined responses can
+		 * not be filtered by address and the fields are dropped instead.
+		 */
+		const match_response = (action.action === 'route') &&
+			((cfg.match_response === '1') || (has_filter && resp_match)),
+		      drop_filter = (has_filter && resp_match && action.action !== 'route');
+
+		if (match_response)
+			push(config.dns.rules, {
+				ip_version: conds.ip_version,
+				query_type: conds.query_type,
+				network: conds.network,
+				protocol: conds.protocol,
+				domain: conds.domain,
+				domain_suffix: conds.domain_suffix,
+				domain_keyword: conds.domain_keyword,
+				domain_regex: conds.domain_regex,
+				port: conds.port,
+				port_range: conds.port_range,
+				source_ip_cidr: conds.source_ip_cidr,
+				source_ip_is_private: conds.source_ip_is_private,
+				source_port: conds.source_port,
+				source_port_range: conds.source_port_range,
+				process_name: conds.process_name,
+				process_path: conds.process_path,
+				user: conds.user,
+				clash_mode: conds.clash_mode,
+				rule_set: get_ruleset(cfg.rule_set),
+				rule_set_ip_cidr_match_source: (cfg.rule_set_ipcidr_match_source === '1') || null,
+				invert: conds.invert,
+				action: 'evaluate',
+				server: action.server
+			});
+
+		push(config.dns.rules, {
 			ip_version: conds.ip_version,
 			query_type: conds.query_type,
 			network: conds.network,
@@ -824,18 +1021,40 @@ if (!isEmpty(main_node)) {
 			rule_set: get_ruleset(cfg.rule_set),
 			rule_set_ip_cidr_match_source: (cfg.rule_set_ipcidr_match_source === '1') || null,
 			invert: conds.invert,
-			action: 'route',
-			server: get_resolver(cfg.server) || 'default-dns',
+			match_response: match_response || null,
+			ip_cidr: drop_filter ? null : cfg.ip_cidr,
+			ip_is_private: drop_filter ? null : ((cfg.ip_is_private === '1') || null),
+			action: action.action,
+			server: action.server,
+			rcode: action.rcode,
 			disable_cache: (cfg.dns_disable_cache === '1') || null,
 			rewrite_ttl: strToInt(cfg.rewrite_ttl),
-			client_subnet: cfg.client_subnet
-		}, cfg['.name'] || cfg.label || 'dns_rule');
-	});
+			/* client_subnet is only accepted by the query based actions */
+			client_subnet: (action.action === 'route') ? cfg.client_subnet : null
+		});
+
+		/* Outbound DNS rule items are removed in sing-box 1.14.0 */
+		const detour = get_detour(cfg.outbound);
+		if (!isEmpty(detour) && type(detour) === 'string' && action.action === 'route')
+			domain_resolvers[detour] = {
+				server: action.server,
+				disable_cache: (cfg.dns_disable_cache === '1') || null,
+				rewrite_ttl: strToInt(cfg.rewrite_ttl),
+				client_subnet: cfg.client_subnet
+			};
+	}
 
 	if (isEmpty(config.dns.rules))
 		config.dns.rules = null;
 
-	config.dns.final = get_resolver(dns_default_server || 'default-dns') || 'default-dns';
+	/* The block-dns server is replaced by the predefined rule action */
+	if (get_resolver(dns_default_server) === 'block-dns') {
+		config.dns.rules = config.dns.rules || [];
+		push(config.dns.rules, { action: 'predefined', rcode: 'NXDOMAIN' });
+		dns_default_server = 'default-dns';
+	}
+
+	config.dns.final = get_resolver(dns_default_server || 'default-dns');
 }
 /* DNS end */
 
@@ -895,12 +1114,13 @@ if (match(proxy_mode, /tun/)) {
 	});
 
 	/*
-	 * `endpoint_independent_nat` is still supported in sing-box 1.11, the
-	 * UDP NAT fields (`udp_mapping` / `udp_filtering`) only exist since 1.14.
+	 * endpoint_independent_nat becomes a no-op in sing-box 1.11.0 and is
+	 * superseded by the UDP NAT fields in sing-box 1.14.0.
 	 */
-	if (!isEmpty(endpoint_independent_nat)) {
+	if (endpoint_independent_nat === '0') {
 		const tun_in = config.inbounds[length(config.inbounds) - 1];
-		tun_in.endpoint_independent_nat = strToBool(endpoint_independent_nat);
+		tun_in.udp_mapping = 'address_and_port_dependent';
+		tun_in.udp_filtering = 'address_and_port_dependent';
 	}
 }
 /* Inbound end */
@@ -948,11 +1168,11 @@ if (!isEmpty(main_node)) {
 
 		if (outbound && !(outbound.type in ['selector', 'urltest'])) {
 			/*
-			 * `route.default_domain_resolver` and the outbound
-			 * `domain_resolver` field only exist since sing-box 1.14, the
-			 * legacy outbound `domain_strategy` is used instead.
-			 */
-			outbound.domain_strategy = cfg.domain_strategy;
+			 * The outbound `domain_strategy` is replaced by the domain
+			 * resolver since sing-box 1.12.0.
+			*/
+			outbound.domain_resolver = domain_resolvers[outbound.tag] ||
+				get_domain_resolver('', cfg.domain_strategy);
 			outbound.bind_interface = cfg.bind_interface;
 			outbound.detour = get_detour(cfg.outbound);
 		}
@@ -1003,15 +1223,26 @@ while (length(groups_tobe_checkedout) > 0) {
 		}
 	});
 }
+
 /*
- * IPv6 is disabled: make every proxy outbound prefer IPv4 when it dials a
- * domain name. This replaces `route.default_domain_resolver`, which is only
- * available since sing-box 1.14.
+ * `config.dns.servers` is built before the proxy outbounds exist, so the
+ * fallback for encrypted resolvers that dial directly is applied here.
  */
-if (ipv6_support !== '1')
-	for (let outbound in config.outbounds)
-		if (!(outbound.type in ['direct', 'selector', 'urltest']) && isEmpty(outbound.domain_strategy))
-			outbound.domain_strategy = 'prefer_ipv4';
+for (let server in config.dns.servers) {
+	if (!(server.type in ['tls', 'https', 'quic', 'h3']) || !detour_is_direct(server.detour))
+		continue;
+
+	const proxy = first_proxy_outbound(config.outbounds);
+
+	if (isEmpty(proxy)) {
+		warn(sprintf('homeproxy: DNS server "%s" is encrypted but no proxy outbound ' +
+		     'is available, queries will most likely time out\n', server.tag));
+	} else {
+		warn(sprintf('homeproxy: DNS server "%s" is encrypted but connects directly, ' +
+		     'routing it through "%s" to keep it reachable\n', server.tag, proxy));
+		server.detour = proxy;
+	}
+}
 /* Outbound end */
 
 /* Routing rules start */
@@ -1019,46 +1250,27 @@ if (ipv6_support !== '1')
 config.route = {
 	rules: [],
 	rule_set: [],
+	/*
+	 * Every dial field using a domain name needs a domain resolver since
+	 * sing-box 1.14.0; this is the fallback for outbounds, endpoints and DNS
+	 * servers that do not name one explicitly.
+	 */
+	default_domain_resolver: {
+		server: 'default-dns',
+		strategy: (ipv6_support !== '1') ? 'ipv4_only' : null
+	},
 	auto_detect_interface: isEmpty(default_interface) ? true : null,
 	default_interface: default_interface
 };
 
 /*
  * Sniffing is a rule action instead of an inbound field since sing-box 1.11.0.
- *
- * The "override destination" part however cannot be expressed by the sniff
- * rule action on sing-box 1.11: the `override_destination` field only exists
- * since 1.12 and is rejected as an unknown field by 1.11, so the sniff action
- * there can only detect the protocol/domain without replacing the connection
- * destination. The deprecated inbound level fields are still honoured by
- * 1.11, so sniffing and the override are written there instead.
- *
- * Only the custom routing mode reads the switch from the configuration, and
- * on 1.11 the switch only controls the destination override, never sniffing
- * itself: a connection that is not sniffed carries no domain, so every
- * domain/ruleset condition of the custom rules silently stops matching and
- * the traffic is handed to the default outbound instead, which looks like
- * "no internet" as soon as that outbound is not a proxy. The other modes have
- * always forced global sniffing and are left untouched.
- */
-if (routing_mode === 'custom') {
-	for (let inbound in config.inbounds) {
-		/* DNS is sniffed through the rule action below */
-		if (inbound.tag === 'dns-in')
-			continue;
-
-		inbound.sniff = true;
-		inbound.sniff_override_destination = (sniff_override === '1');
-	}
-}
-else {
-	push(config.route.rules, { action: 'sniff' });
-}
-
-/*
  * The DNS inbound is always sniffed so that queries can be hijacked below.
  */
-push(config.route.rules, { inbound: 'dns-in', action: 'sniff' });
+if (sniff_override === '1')
+	push(config.route.rules, { action: 'sniff' });
+else
+	push(config.route.rules, { inbound: 'dns-in', action: 'sniff' });
 
 /* The special dns outbound is replaced by the hijack-dns rule action */
 push(config.route.rules, { protocol: 'dns', action: 'hijack-dns' });
@@ -1088,7 +1300,7 @@ if (!isEmpty(main_node)) {
 			return null;
 
 		const outbound = get_outbound(cfg.outbound);
-		let rule = {
+		let conds = {
 			ip_version: strToInt(cfg.ip_version),
 			protocol: cfg.protocol,
 			network: cfg.network,
@@ -1113,13 +1325,9 @@ if (!isEmpty(main_node)) {
 			invert: (cfg.invert === '1') || null
 		};
 
-		/*
-		 * `block` is a rule action since sing-box 1.11.0 and a rule action
-		 * only accepts a single outbound tag, multi outbound selections are
-		 * expanded into one rule per outbound by build_route_rules().
-		 */
-		for (let route_rule in build_route_rules(rule, outbound))
-			push(config.route.rules, route_rule);
+		/* `block` is a rule action instead of an outbound since sing-box 1.11.0 */
+		for (let rule in build_route_rules(conds, outbound))
+			push(config.route.rules, rule);
 	});
 
 	const final_outbound = get_outbound(default_outbound);
@@ -1149,6 +1357,83 @@ if (!isEmpty(main_node)) {
 	}
 };
 
+/*
+ * Clients that carry their own encrypted resolver - browsers with "secure DNS",
+ * TVBox forks, Android private DNS - open a port 443 connection to a well known
+ * DoH endpoint. These endpoints sit outside of mainland China, so a direct dial
+ * hangs for the whole connect timeout and the client keeps retrying, which is
+ * the endless `dial tcp 104.16.248.249:443: i/o timeout | dial tcp
+ * 104.16.249.249:443: i/o timeout` flood. It is somebody else's resolver: it
+ * only works when it is reachable, so it belongs on the proxy as soon as the
+ * fall through outbound is direct. Traffic matched by a user rule never gets
+ * here.
+ */
+const known_doh_domains = [
+	'cloudflare-dns.com',
+	'chrome.cloudflare-dns.com',
+	'mozilla.cloudflare-dns.com',
+	'firefox.cloudflare-dns.com',
+	'security.cloudflare-dns.com',
+	'family.cloudflare-dns.com',
+	'dns.google',
+	'dns.google.com',
+	'dns.quad9.net',
+	'dns.nextdns.io',
+	'doh.opendns.com',
+	'dns.adguard-dns.com',
+	'dns.adguard.com',
+	'unfiltered.adguard-dns.com',
+	'doh.mullvad.net',
+	'dns.mullvad.net',
+	'doh.cleanbrowsing.org',
+	'doh.libredns.gr'
+];
+
+if (config.route.final === 'direct-out') {
+	const proxy = preferred_proxy_outbound(config.outbounds);
+
+	if (!isEmpty(proxy)) {
+		warn(sprintf('homeproxy: the default outbound is direct, routing the known ' +
+		     'encrypted DNS endpoints through "%s" so that clients using DoH keep a ' +
+		     'reachable resolver\n', proxy));
+		push(config.route.rules, {
+			domain: known_doh_domains,
+			action: 'route',
+			outbound: proxy
+		});
+	}
+}
+
+/*
+ * A resolver reached through the proxy answers with an overseas view of the
+ * network, but `route.final` decides per connection whether it is dialed
+ * directly. When the default outbound is "direct", every name that no rule
+ * set covers resolves to a foreign anycast address and is then dialed
+ * straight into the wall - the endless `dial tcp 104.16.x.x:443: i/o
+ * timeout` pattern. Direct traffic has to be resolved by a resolver that is
+ * reachable directly, otherwise the answer is unusable.
+ *
+ * Proxied traffic is unaffected: its domain matched a rule before the query
+ * was ever sent, so the remote resolver is still the one asking.
+ */
+if (config.route.final === 'direct-out' && !isEmpty(config.dns.final) &&
+    config.dns.final !== 'default-dns') {
+	let final_dns = null;
+	for (let server in config.dns.servers)
+		if (server.tag === config.dns.final) {
+			final_dns = server;
+			break;
+		}
+
+	if (final_dns && !detour_is_direct(final_dns.detour)) {
+		warn(sprintf('homeproxy: DNS server "%s" resolves through "%s" while the default ' +
+		     'outbound is direct, unmatched domains would get unreachable addresses; ' +
+		     'falling back to "default-dns" for the final answer\n',
+		     config.dns.final, final_dns.detour));
+		config.dns.final = 'default-dns';
+	}
+}
+
 /* Rule set */
 if (routing_mode === 'custom') {
 	uci.foreach(uciconfig, uciruleset, (cfg) => {
@@ -1174,8 +1459,7 @@ if (routing_mode === 'custom') {
 		cache_file: {
 			enabled: true,
 			path: HP_DIR + '/cache.db',
-			/* `store_dns` is called `store_rdrc` in sing-box 1.11 */
-			store_rdrc: (cache_file_store_dns === '1') || null
+			store_dns: (cache_file_store_dns === '1') || null
 		}
 	};
 	/* Clash API */

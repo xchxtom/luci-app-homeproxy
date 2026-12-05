@@ -131,11 +131,9 @@ uci.foreach(uciconfig, uciserver, (cfg) => {
 			cipher_suites: cfg.tls_cipher_suites,
 			certificate_path: cfg.tls_cert_path,
 			key_path: cfg.tls_key_path,
-			/*
-			 * Inline ACME is configured with the `acme` field in sing-box
-			 * 1.11, it was renamed to `certificate_provider` in 1.14.
-			 */
-			acme: (cfg.tls_acme === '1') ? {
+			/* Inline ACME is deprecated in sing-box 1.14.0 */
+			certificate_provider: (cfg.tls_acme === '1') ? {
+				type: 'acme',
 				domain: cfg.tls_acme_domains,
 				data_directory: HP_DIR + '/certs',
 				default_server_name: cfg.tls_acme_dsn,
@@ -161,7 +159,7 @@ uci.foreach(uciconfig, uciserver, (cfg) => {
 				enabled: true,
 				private_key: cfg.tls_reality_private_key,
 				short_id: cfg.tls_reality_short_id,
-				max_time_difference: cfg.tls_reality_max_time_difference ? (cfg.max_time_difference + 's') : null,
+				max_time_difference: cfg.tls_reality_max_time_difference ? (cfg.tls_reality_max_time_difference + 's') : null,
 				handshake: {
 					server: cfg.tls_reality_server_addr,
 					server_port: strToInt(cfg.tls_reality_server_port)

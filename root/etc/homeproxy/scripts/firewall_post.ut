@@ -93,6 +93,37 @@ const control_info = {};
 
 for (let i in control_options)
 	control_info[i] = uci.get(cfgname, 'control', i);
+
+/*
+ * `listen_interfaces` gates every interception chain. When it is empty the
+ * generated rules had no iifname match at all, so *any* interface - including
+ * WAN - was redirected into sing-box: inbound port scans and P2P peers ended
+ * up as `127.0.0.1:<redirect_port> -> <wan-ip>:<port>` connections that die
+ * after a second.  Fall back to the local bridge list instead of "everything".
+ */
+function default_listen_interfaces() {
+	let result = [];
+
+	uci.load('network');
+
+	const lan = uci.get('network', 'lan', 'device') || uci.get('network', 'lan', 'ifname');
+	if (!isEmpty(lan))
+		result = filter(split(lan, ' '), (i) => length(i) > 0);
+
+	uci.foreach('network', 'device', (cfg) => {
+		if (!isEmpty(cfg.name) && cfg.type === 'bridge' && !match(cfg.name, /^br-wan/))
+			push(result, cfg.name);
+	});
+
+	return uniq(result);
+}
+
+if (isEmpty(control_info.listen_interfaces)) {
+	const auto_interfaces = default_listen_interfaces();
+
+	if (!isEmpty(auto_interfaces))
+		control_info.listen_interfaces = auto_interfaces;
+}
 /* UCI config end */
 -%}
 
@@ -233,6 +264,20 @@ set homeproxy_routing_port {
 }
 {% endif %}
 
+{# DNS hijack #}
+{# Clients that ignore the DHCP-provided resolver (8.8.8.8, 114.114.114.114,
+   DoT-style plain 53, ...) would bypass dnsmasq, skip the split resolver and
+   leak every query.  Redirect all forwarded DNS to the router so dnsmasq
+   always gets the final say.  The router itself is untouched (output path). #}
+chain homeproxy_dns_hijack {
+	type nat hook prerouting priority -110; policy accept
+	{% if (control_info.listen_interfaces): %}
+	meta iifname {{ array_to_nftarr(control_info.listen_interfaces) }} meta l4proto { tcp, udp } th dport 53 counter redirect to :53
+	{% else %}
+	meta l4proto { tcp, udp } th dport 53 counter redirect to :53
+	{% endif %}
+}
+
 {# TCP redirect #}
 {% if (match(proxy_mode, /redirect/)): %}
 chain homeproxy_redirect_proxy {
@@ -246,8 +291,19 @@ chain homeproxy_redirect_proxy_port {
 	goto homeproxy_redirect_proxy
 }
 
+{# WAN side ACL - only the addresses listed in wan_proxy_* may be proxied
+   when the connection does not come from a LAN interface. #}
+chain homeproxy_redirect_wan_acl {
+	ip daddr @homeproxy_wan_proxy_addr_v4 counter goto homeproxy_redirect_proxy_port
+	{% if (ipv6_support === '1'): %}
+	ip6 daddr @homeproxy_wan_proxy_addr_v6 counter goto homeproxy_redirect_proxy_port
+	{% endif %}
+	counter return
+}
+
 chain homeproxy_redirect_lanac {
 	{% if (control_info.listen_interfaces): %}
+	meta iifname != {{ array_to_nftarr(control_info.listen_interfaces) }} counter jump homeproxy_redirect_wan_acl
 	meta iifname != {{ array_to_nftarr(control_info.listen_interfaces) }} counter return
 	{% endif %}
 	meta mark {{ self_mark }} counter return
@@ -281,6 +337,12 @@ chain homeproxy_redirect_lanac {
 
 chain homeproxy_redirect {
 	meta mark {{ self_mark }} counter return
+
+	{# Traffic whose destination is an address of this router - the WAN address
+	   included - is local output or a hairpin connection. Proxying it produces
+	   nothing but `127.0.0.1:<port> -> <wan ip>:<port>` failures, and the hits
+	   on a public address are typically P2P/self-connect noise. #}
+	fib daddr type local counter return
 
 	ip daddr @homeproxy_wan_proxy_addr_v4 counter goto homeproxy_redirect_proxy_port
 	{% if (ipv6_support === '1'): %}
@@ -410,6 +472,9 @@ chain homeproxy_mangle_lanac {
 }
 
 chain homeproxy_mangle_prerouting {
+	{# Same as the TCP redirect chain: never tproxy traffic aimed at this router #}
+	fib daddr type local counter return
+
 	ip daddr @homeproxy_wan_proxy_addr_v4 counter goto homeproxy_mangle_tproxy_port
 	{% if (ipv6_support === '1'): %}
 	ip6 daddr @homeproxy_wan_proxy_addr_v6 counter goto homeproxy_mangle_tproxy_port
@@ -473,6 +538,8 @@ chain homeproxy_mangle_prerouting {
 
 chain homeproxy_mangle_output {
 	meta mark {{ self_mark }} counter return
+
+	fib daddr type local counter return
 
 	ip daddr @homeproxy_wan_proxy_addr_v4 counter goto homeproxy_mangle_mark
 	{% if (ipv6_support === '1'): %}
