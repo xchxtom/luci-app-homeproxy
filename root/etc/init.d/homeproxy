@@ -14,6 +14,8 @@ PROG="/usr/bin/sing-box"
 HP_DIR="/etc/homeproxy"
 RUN_DIR="/var/run/homeproxy"
 LOG_PATH="$RUN_DIR/homeproxy.log"
+# Path of the directory the running dnsmasq instance really reads, recorded by
+# start_service() so that stop_service()/failover.sh clean up the same place.
 DNSMASQ_STATE="$RUN_DIR/dnsmasq.dir"
 # Legacy location used by older releases; still cleaned up on stop.
 LEGACY_DNSMASQ_DIR="/tmp/dnsmasq.d/dnsmasq-homeproxy.d"
@@ -27,10 +29,12 @@ log() {
 #
 # dnsmasq only loads the single directory selected by
 # `dhcp.@dnsmasq[0].confdir` (default: /tmp/dnsmasq.<instance>.d) and ujail
-# bind-mounts exactly that directory.  Writing the hijack rules to a fixed
-# /tmp/dnsmasq.d therefore has no effect on firmware where the default
-# instance directory is used (iStoreOS / OpenWrt 24.10+), which silently
-# leaves DNS unmanaged and allows polluted answers to leak in.
+# bind-mounts exactly that directory. Writing the hijack rules to a fixed
+# /tmp/dnsmasq.d therefore has no effect on firmware where the per-instance
+# default is used (iStoreOS / OpenWrt 24.10+): the "server=/domain/127.0.0.1"
+# lines are never loaded, dnsmasq keeps using the WAN resolvers and polluted
+# answers leak in, while every domain based routing rule silently loses its
+# resolver.
 resolve_dnsmasq_dir() {
 	local confdir
 	confdir="$(uci -q get dhcp.@dnsmasq[0].confdir)"
@@ -103,8 +107,6 @@ start_service() {
 		return 1
 	fi
 
-	mkdir -p "$RUN_DIR"
-
 	if [ "$outbound_node" != "nil" ]; then
 		# Generate/Validate client config
 		ucode -S "$HP_DIR/scripts/generate_client.uc" 2>>"$LOG_PATH"
@@ -141,17 +143,13 @@ start_service() {
 		config_get_bool ipv6_support "config" "ipv6_support" "0"
 		local dns_port china_dns_server china_dns_port dnsmasq_dir
 		config_get dns_port "infra" "dns_port" "5333"
-		china_dns_server=""
-
-		# Write the rules into the directory dnsmasq actually loads, otherwise
-		# they are never read and DNS keeps going to the WAN resolvers.
 		dnsmasq_dir="$(resolve_dnsmasq_dir)"
 		echo "$dnsmasq_dir" > "$DNSMASQ_STATE"
 		mkdir -p "$dnsmasq_dir"
-		# Drop rules from a previous run / from the legacy location.
-		rm -f "$dnsmasq_dir"/homeproxy-*.conf
+		# Drop everything a previous release left in the fixed /tmp/dnsmasq.d,
+		# plus our own files from an earlier start in the detected directory.
 		rm -rf "$LEGACY_DNSMASQ_DIR" "/tmp/dnsmasq.d/dnsmasq-homeproxy.conf"
-
+		rm -f "$dnsmasq_dir"/homeproxy-*.conf
 		case "$routing_mode" in
 		"gfwlist")
 			[ "$ipv6_support" -eq "0" ] || local gfw_nftset_v6=",6#inet#fw4#homeproxy_gfw_list_v6"
@@ -380,7 +378,7 @@ start_service() {
 	fw4 reload >"/dev/null" 2>&1
 	# `fw4 reload` drops /var/run/fw4.state and dies silently when that file is
 	# missing (stderr is redirected above), leaving the previous ruleset in
-	# place.  Verify that the generated rules really landed, and recover with a
+	# place. Verify that the generated rules really landed, and recover with a
 	# full firewall restart when they did not.
 	if [ "$outbound_node" != "nil" ] && \
 		{ ! nft list ruleset 2>/dev/null | grep -q "jump homeproxy_"; \
@@ -472,7 +470,10 @@ stop_service() {
 	echo > "$RUN_DIR/fw4_post.nft" 2>"/dev/null"
 	fw4 reload >"/dev/null" 2>&1
 
-	# Remove DNS hijack
+	# Remove DNS hijack. The directory has to be resolved the same way as in
+	# start_service(): the state file is authoritative, and the resolver
+	# covers the case where the service is stopped before it ever started
+	# (fresh package, or a stop right after a reboot).
 	local dnsmasq_dir
 	dnsmasq_dir="$(cat "$DNSMASQ_STATE" 2>/dev/null)"
 	[ -n "$dnsmasq_dir" ] || dnsmasq_dir="$(resolve_dnsmasq_dir)"

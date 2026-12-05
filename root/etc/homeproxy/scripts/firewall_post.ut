@@ -99,7 +99,7 @@ for (let i in control_options)
  * generated rules had no iifname match at all, so *any* interface - including
  * WAN - was redirected into sing-box: inbound port scans and P2P peers ended
  * up as `127.0.0.1:<redirect_port> -> <wan-ip>:<port>` connections that die
- * after a second.  Fall back to the local bridge list instead of "everything".
+ * after a second. Fall back to the local bridge list instead of "everything".
  */
 function default_listen_interfaces() {
 	let result = [];
@@ -266,9 +266,9 @@ set homeproxy_routing_port {
 
 {# DNS hijack #}
 {# Clients that ignore the DHCP-provided resolver (8.8.8.8, 114.114.114.114,
-   DoT-style plain 53, ...) would bypass dnsmasq, skip the split resolver and
-   leak every query.  Redirect all forwarded DNS to the router so dnsmasq
-   always gets the final say.  The router itself is untouched (output path). #}
+   ...) would bypass dnsmasq, skip the split resolver and leak every query.
+   Redirect forwarded DNS to the router so dnsmasq always has the final say.
+   The router itself is untouched because only prerouting is hooked. #}
 chain homeproxy_dns_hijack {
 	type nat hook prerouting priority -110; policy accept
 	{% if (control_info.listen_interfaces): %}

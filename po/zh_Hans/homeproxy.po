@@ -2948,3 +2948,15 @@ msgstr "连续检测失败多少次后降级为直连。"
 
 #~ msgid "Match outbound."
 #~ msgstr "匹配出站。"
+
+#: htdocs/luci-static/resources/view/homeproxy/client.js:940
+msgid "Not supported: match IP CIDR with query response."
+msgstr "不支持：根据查询响应匹配 IP CIDR。"
+
+#: htdocs/luci-static/resources/view/homeproxy/client.js:946
+msgid "Not supported: match private IP with query response."
+msgstr "不支持：根据查询响应匹配私有 IP。"
+
+#: htdocs/luci-static/resources/view/homeproxy/client.js:1008
+msgid "Not supported by sing-box 1.11, use the domain strategy of the outbound instead."
+msgstr "sing-box 1.11 不支持该选项，请改用出站的域名解析策略。"
