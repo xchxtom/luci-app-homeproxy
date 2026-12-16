@@ -144,7 +144,7 @@ return view.extend({
 		var m, s, o, ss, so;
 
 		var features = data[1],
-		    hosts = data[2]?.hosts,
+		    hosts = data[2],
 			api_port = uci.get(data[0], 'experimental', 'clash_api_port'),
 			api_secret = data[3]?.secret || '',
 			nginx_support = uci.get(data[0], 'experimental', 'nginx_support') || '0',
